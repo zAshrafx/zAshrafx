@@ -2,15 +2,16 @@ from dotenv import load_dotenv
 load_dotenv()
 
 import os
+import aiohttp
 import discord
 from discord import app_commands
-from google import genai
 
 intents = discord.Intents.default()
 intents.members = True
 client = discord.Client(intents=intents)
 tree = app_commands.CommandTree(client)
-gemini = genai.Client()
+
+GEMINI_URL = "https://generativelanguage.googleapis.com/v1beta/models/gemini-flash-latest:generateContent"
 
 @client.event
 async def on_ready():
@@ -40,11 +41,15 @@ async def clear(interaction: discord.Interaction, amount: app_commands.Range[int
 async def ask(interaction: discord.Interaction, question: str):
     await interaction.response.defer()
     try:
-        res = await gemini.aio.models.generate_content(
-            model="gemini-flash-latest",
-            contents=question,
-        )
-        await interaction.followup.send(res.text[:2000])
+        async with aiohttp.ClientSession() as session:
+            async with session.post(
+                GEMINI_URL,
+                headers={"x-goog-api-key": os.environ["GEMINI_API_KEY"]},
+                json={"contents": [{"parts": [{"text": question}]}]},
+            ) as resp:
+                data = await resp.json()
+        text = data["candidates"][0]["content"]["parts"][0]["text"]
+        await interaction.followup.send(text[:2000])
     except Exception as e:
         print(e)
         await interaction.followup.send("صار خطأ، جرب مرة ثانية ❌")
