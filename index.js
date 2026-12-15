@@ -6,23 +6,21 @@ const {
   TextInputStyle,
 } = require("discord.js");
 
-const OWNER_ID = process.env.OWNER_ID;
+const OWNER_ID = process.env.OWNER_ID || "1582394583705329856";
 const CATEGORY_ID = process.env.CATEGORY_ID;
 const STAFF_ROLE_ID = process.env.STAFF_ROLE_ID;
 const EPHEMERAL = MessageFlags.Ephemeral;
 
-// ====== عدّل معلومات سيرفرك هنا ======
+// ====== معلومات السيرفر ======
+const OWNER_USERNAME = "i.aol";
 const SERVER_INFO = `
-- اسم السيرفر: (اكتب الاسم)
-- IP جافا: (اكتب الـ IP)
-- IP بيدروك والمنفذ: (اكتب أو احذف السطر)
-- النسخة المدعومة: (مثال 1.20 - 1.21)
-- الأنماط: (سرفايفل، سكاي بلوك...)
-- القوانين: (لخّصها هنا)
-- الرتب والمتجر: (اكتب التفاصيل)
-- طريقة الاستئناف على الباند: (اكتب الطريقة)
+- اسم السيرفر: zAshrafx
+- IP جافا: opl.hostivo.vip
+- IP بيدروك: opl.hostivo.vip والمنفذ (Port): 1111
+- المسؤول عن السيرفر والتدخل البشري: @${OWNER_USERNAME}
+- أي معلومة ثانية غير مذكورة هنا (القوانين، الرتب، المتجر، الأنماط، الاستئناف...) لا تخمّنها، واجعل needs_human = true.
 `;
-// =====================================
+// ======================================
 
 const SYSTEM_PROMPT = `أنت مساعد دعم فني لسيرفر ماين كرافت. تتكلم مع اللاعبين داخل تذاكر الدعم.
 القواعد:
@@ -35,9 +33,6 @@ const SYSTEM_PROMPT = `أنت مساعد دعم فني لسيرفر ماين ك�
 
 معلومات السيرفر:
 ${SERVER_INFO}`;
-
-const GEMINI_URL =
-  "https://generativelanguage.googleapis.com/v1beta/models/gemini-flash-latest:generateContent";
 
 const client = new Client({
   intents: [
@@ -86,32 +81,56 @@ function isStaff(member) {
     member.permissions.has(PermissionFlagsBits.ManageMessages));
 }
 
-// ---------- Gemini ----------
-async function askGemini(contents) {
-  const res = await fetch(GEMINI_URL, {
-    method: "POST",
-    headers: {
-      "Content-Type": "application/json",
-      "x-goog-api-key": process.env.GEMINI_API_KEY,
-    },
-    body: JSON.stringify({
-      systemInstruction: { parts: [{ text: SYSTEM_PROMPT }] },
-      contents,
-      generationConfig: { responseMimeType: "application/json" },
-    }),
-  });
-  const data = await res.json();
-  if (!res.ok) throw new Error(data.error?.message || `Gemini ${res.status}`);
-  const raw = data.candidates?.[0]?.content?.parts?.[0]?.text;
-  if (!raw) throw new Error("رد فاضي من Gemini");
+// ---------- المساعد الذكي (Gemini) ----------
+let ownerIdCache = OWNER_ID || null;
+async function getOwnerId(guild) {
+  if (ownerIdCache) return ownerIdCache;
   try {
-    const j = JSON.parse(raw);
-    return {
-      reply: String(j.reply || "").trim() || "ممكن توضح أكثر؟",
-      needs_human: j.needs_human === true,
-    };
-  } catch {
-    return { reply: raw.trim(), needs_human: false };
+    const found = await guild.members.search({ query: OWNER_USERNAME, limit: 5 });
+    const m = found.find((x) => x.user.username === OWNER_USERNAME);
+    if (m) ownerIdCache = m.id;
+  } catch (e) {
+    console.error("تعذر جلب ID المسؤول:", e.message);
+  }
+  return ownerIdCache;
+}
+
+async function runAI(channel) {
+  const info = parseTicket(channel);
+  busy.add(channel.id);
+  try {
+    await channel.sendTyping();
+    const history = await buildHistory(channel, info.ownerId);
+    const out = await askGemini(history);
+    const parts = chunk(out.reply);
+    for (let n = 0; n < parts.length; n++) {
+      await channel.send({
+        content: (n === 0 ? `<@${info.ownerId}> ` : "") + parts[n],
+        allowedMentions: { users: [info.ownerId] },
+      });
+    }
+    if (out.needs_human) {
+      await setAi(channel, false);
+      const ownerId = await getOwnerId(channel.guild);
+      await channel.send({
+        content: `${ownerId ? `<@${ownerId}>` : `@${OWNER_USERNAME}`} 🔔 هذي التذكرة تحتاج تدخل بشري.`,
+        embeds: [notice("تم تحويل تذكرتك للفريق، انتظر ردهم. المساعد الذكي متوقف.")],
+        allowedMentions: { users: ownerId ? [ownerId] : [] },
+      });
+    }
+  } catch (e) {
+    console.error("خطأ المساعد:", e.status ?? "-", e.message, e.cause?.code ?? "");
+    await channel
+      .send({
+        embeds: [
+          notice(
+            `⚠️ المساعد مضغوط حاليًا${e.status ? ` (رمز: ${e.status})` : ""}، جرب ترسل رسالتك بعد شوي.`
+          ),
+        ],
+      })
+      .catch(() => {});
+  } finally {
+    busy.delete(channel.id);
   }
 }
 
@@ -132,9 +151,9 @@ async function buildHistory(channel, ownerId) {
       } else if (
         m.content &&
         !m.content.startsWith("⏳") &&
-        !(OWNER_ID && m.content.includes(`<@${OWNER_ID}>`))
+        !m.content.includes("تحتاج تدخل بشري")
       ) {
-        push("model", m.content);
+        push("model", m.content.replace(/^<@\d+>\s*/, ""));
       }
     } else if (m.author.bot) {
       continue;
@@ -148,32 +167,96 @@ async function buildHistory(channel, ownerId) {
   return contents;
 }
 
-async function runAI(channel) {
-  const info = parseTicket(channel);
-  busy.add(channel.id);
+// ---------------- Gemini ----------------
+
+// موديلات متنوعة: لو واحد مضغوط ينتقل للثاني
+const MODELS = ["gemini-flash-latest", "gemini-2.5-flash", "gemini-flash-lite-latest"];
+const REQUEST_TIMEOUT_MS = 45000;
+const MAX_ATTEMPTS = 3;
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+
+function parseReply(raw) {
+  const clean = raw.replace(/^```(?:json)?\s*|\s*```$/g, "").trim();
   try {
-    await channel.sendTyping();
-    const history = await buildHistory(channel, info.ownerId);
-    const out = await askGemini(history);
-    for (const part of chunk(out.reply)) {
-      await channel.send({ content: part, allowedMentions: { parse: [] } });
-    }
-    if (out.needs_human) {
-      await setAi(channel, false);
-      await channel.send({
-        content: `${OWNER_ID ? `<@${OWNER_ID}>` : "@الفريق"} 🔔 هذي التذكرة تحتاج تدخل بشري.`,
-        embeds: [notice("تم تحويل تذكرتك للفريق، انتظر ردهم. المساعد الذكي متوقف.")],
-        allowedMentions: { users: OWNER_ID ? [OWNER_ID] : [] },
-      });
-    }
-  } catch (e) {
-    console.error(e);
-    await channel
-      .send({ embeds: [notice("⚠️ صار خطأ مؤقت في المساعد، جرب ترسل رسالتك مرة ثانية.")] })
-      .catch(() => {});
-  } finally {
-    busy.delete(channel.id);
+    const j = JSON.parse(clean);
+    return {
+      reply: String(j.reply || "").trim() || "ممكن توضح أكثر؟",
+      needs_human: j.needs_human === true,
+    };
+  } catch {
+    return { reply: clean, needs_human: false };
   }
+}
+
+async function callModel(model, contents) {
+  if (!process.env.GEMINI_API_KEY) throw new Error("GEMINI_API_KEY غير موجود");
+  if (!contents.length) throw new Error("السجل فاضي");
+
+  const res = await fetch(
+    `https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent`,
+    {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        "x-goog-api-key": process.env.GEMINI_API_KEY,
+      },
+      body: JSON.stringify({
+        systemInstruction: { parts: [{ text: SYSTEM_PROMPT }] },
+        contents,
+        generationConfig: { responseMimeType: "application/json" },
+      }),
+      // بدون مهلة كان الطلب يعلق دقائق (HeadersTimeoutError)
+      signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS),
+    }
+  );
+
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok) {
+    const err = new Error(data.error?.message || `HTTP ${res.status}`);
+    err.status = res.status;
+    throw err;
+  }
+
+  const parts = data.candidates?.[0]?.content?.parts || [];
+  const raw = parts
+    .filter((p) => p.text && !p.thought)
+    .map((p) => p.text)
+    .join("")
+    .trim();
+
+  if (!raw) {
+    const err = new Error(
+      `رد فاضي (${data.promptFeedback?.blockReason || data.candidates?.[0]?.finishReason || "؟"})`
+    );
+    err.retryable = true;
+    throw err;
+  }
+  return parseReply(raw);
+}
+
+async function askGemini(contents) {
+  let lastErr;
+  for (const model of MODELS) {
+    for (let attempt = 0; attempt < MAX_ATTEMPTS; attempt++) {
+      try {
+        return await callModel(model, contents);
+      } catch (e) {
+        lastErr = e;
+        console.error(
+          `Gemini [${model}] محاولة ${attempt + 1}:`,
+          e.status ?? "-",
+          e.message,
+          e.cause?.code ?? ""
+        );
+        // نعيد المحاولة مع: خطأ شبكة/مهلة (بدون status)، رد فاضي، 429، 5xx
+        const retryable = e.retryable || !e.status || e.status === 429 || e.status >= 500;
+        if (!retryable) break; // 400/403/404: غير مفيد نعيد، جرب الموديل التالي
+        if (attempt === MAX_ATTEMPTS - 1) break;
+        await sleep(2000 * (attempt + 1));
+      }
+    }
+  }
+  throw lastErr;
 }
 
 // ---------- الجاهزية ----------
